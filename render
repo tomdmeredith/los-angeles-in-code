@@ -1,0 +1,112 @@
+#!/bin/bash
+# Use the system Bash and macOS frameworks. Only a movie needs FFmpeg.
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+./render [--frame N | --movie FIRST END] [options]
+
+  --frame N          PNG of a single frame (default 74)
+  --movie FIRST END  Silent MP4 at 24 fps, excluding END (requires FFmpeg)
+  --width N          16:9 width, multiple of 32 from 320 to 3840 (default 1280)
+  --samples N        1 to 64 shutter samples (default 7 for stills, 4 for movies)
+  --advance N        Shift Coliseum action by -12 to 12 frames against the camera
+  --output PATH      Write a PNG or MP4 here, replacing the previous render
+  --help             Show these options
+
+The opening spans frames 0 to 95. The complete timeline runs from 0 to 2654.
+Examples
+  ./render
+  ./render --frame 74 --advance 6 --output out/early.png
+  ./render --movie 51 96 --width 960 --samples 4 --output out/seats.mp4
+HELP
+}
+fail() { echo "render: $*" >&2; exit 2; }
+integer() {
+    [[ "$1" =~ ^-?(0|[1-9][0-9]{0,4})$ ]] || fail "Expected an integer, got '$1'."
+}
+
+mode=png first=74 end=75 width=1280 samples= advance=0 output= shot=
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --frame|--movie)
+            [[ -z "$shot" ]] || fail "Choose just one frame or movie range."
+            shot=$1
+            (( $# >= 2 )) || fail "$1 needs a frame number."
+            integer "$2"
+            first=$2
+            if [[ "$1" == --movie ]]; then
+                (( $# >= 3 )) || fail "--movie needs FIRST and END."
+                integer "$3"
+                mode=movie end=$3
+                shift 3
+            else
+                end=$((first+1))
+                shift 2
+            fi ;;
+        --width|--samples|--advance)
+            (( $# >= 2 )) || fail "$1 needs a value."
+            integer "$2"
+            case "$1" in
+                --width) width=$2 ;;
+                --samples) samples=$2 ;;
+                --advance) advance=$2 ;;
+            esac
+            shift 2 ;;
+        --output)
+            [[ -n "${2:-}" ]] || fail "--output needs a path."
+            output=$2
+            shift 2 ;;
+        *) fail "Unknown option '$1'. Run ./render --help." ;;
+    esac
+done
+
+(( 0 <= first && first < end && end <= 2655 )) || fail "Use 0 <= FIRST < END <= 2655."
+(( 320 <= width && width <= 3840 && width % 32 == 0 )) || fail "Width must be a multiple of 32 from 320 to 3840."
+(( -12 <= advance && advance <= 12 )) || fail "Advance must be between -12 and 12."
+(( advance == 0 || end <= 96 )) || fail "Advance applies only to frames 0 through 95."
+root=$(cd "$(dirname "$0")" && pwd)
+if [[ "$mode" == movie ]]; then
+    samples=${samples:-4}
+    output=${output:-"$root/out/coliseum.mp4"}
+    [[ "$output" == *.mp4 ]] || fail "Use an .mp4 output for movies."
+    command -v ffmpeg >/dev/null || fail "Movie rendering needs FFmpeg with libx264."
+else
+    samples=${samples:-7}
+    output=${output:-"$root/out/coliseum.png"}
+    [[ "$output" == *.png ]] || fail "Use a .png output for stills."
+fi
+(( 1 <= samples && samples <= 64 )) || fail "Choose 1 to 64 shutter samples."
+[[ "$output" == /* ]] || output="$PWD/$output"
+[[ ! -d "$output" ]] || fail "Output must be a file."
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "Use a native Apple Silicon macOS shell."
+xcrun --find clang++ >/dev/null || fail "Install the Xcode Command Line Tools."
+
+cd "$root"
+mkdir -p out "$(dirname "$output")"
+for source in render src/*.mm src/*.h src/*.inc; do
+    if [[ ! -x out/projector || "$source" -nt out/projector ]]; then
+        echo "Building the renderer..." >&2
+        xcrun clang++ -std=c++20 -O1 -ffast-math -fobjc-arc src/film.mm \
+            -framework Foundation -framework Metal -framework CoreGraphics -framework ImageIO \
+            -o out/projector
+        break
+    fi
+done
+
+# Publish the image only after the renderer and encoder both succeed.
+temp=$(mktemp "$output.XXXXXX")
+trap 'rm -f "$temp"' EXIT
+args=("$width" "$first" "$end" "$samples" "$advance" "$mode")
+if [[ "$mode" == movie ]]; then
+    out/projector "${args[@]}" | ffmpeg -v error -nostdin -xerror -y \
+        -f rawvideo -pixel_format rgba -video_size "${width}x$((width*9/16))" -framerate 24 -i - \
+        -vf 'scale=out_color_matrix=bt709,format=yuv420p' -c:v libx264 -crf 16 \
+        -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart -f mp4 "$temp"
+else
+    out/projector "${args[@]}" > "$temp"
+fi
+mv -f "$temp" "$output"
+trap - EXIT
+echo "$output"

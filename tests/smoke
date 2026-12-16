@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail() { echo "smoke: $*" >&2; exit 1; }
+reject() {
+    if ./render "$@" >/dev/null 2>&1; then
+        fail "Renderer accepted invalid arguments $*"
+    else
+        [[ $? == 2 ]] || fail "Expected exit 2 for $*"
+    fi
+}
+
+reject --frame -1
+reject --movie 51 51
+reject --movie 0 2656
+reject --frame 4 --movie 55 65
+reject --frame 96 --advance 1
+reject --width 719
+reject --width '1+319'
+reject --samples 0
+reject --advance 13
+reject --output out/image.mp4
+reject --unknown
+
+mkdir -p out
+work=$(mktemp -d out/test.XXXXXX)
+for timing in 0 6; do
+    file="$work/seats-$timing.png"
+    ./render --width 640 --samples 4 --frame 74 --advance "$timing" --output "$file"
+    info=$(sips -g format -g pixelWidth -g pixelHeight "$file")
+    [[ "$info" == *'format: png'* && "$info" == *'pixelWidth: 640'* && "$info" == *'pixelHeight: 360'* ]] ||
+        fail "Unexpected image properties"
+done
+if cmp -s "$work/seats-0.png" "$work/seats-6.png"; then fail "Advance did not change the image"; fi
+
+if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
+    clip="$work/clip.mp4"
+    ./render --movie 51 96 --width 320 --samples 1 --output "$clip"
+    probe() { ffprobe -v error -select_streams v:0 -show_entries "stream=$1" -of csv=p=0 "$clip"; }
+    [[ $(probe nb_frames) == 45 && $(probe r_frame_rate) == 24/1 && $(probe pix_fmt) == yuv420p ]] ||
+        fail "Expected 45 frames of YUV 4:2:0 video at 24 fps"
+    ffmpeg -v error -xerror -nostdin -i "$clip" -f null -
+else
+    echo "Skipping movie tests. Install FFmpeg and ffprobe to enable them."
+fi
+echo "Smoke tests passed. Inspect the images in $work"
